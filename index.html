@@ -1,0 +1,582 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>云端信使 · Ring Run</title>
+<style>
+  html,body{margin:0;height:100%;background:#0b1626;overflow:hidden;font-family:"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:radial-gradient(1200px 700px at 50% 30%,#173a5e,#0b1626)}
+  canvas{width:min(100vw,177.78vh);height:min(56.25vw,100vh);display:block;box-shadow:0 20px 80px rgba(0,0,0,.55);border-radius:6px;background:#87bfe8}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="1280" height="720"></canvas></div>
+<script>
+"use strict";
+/* 云端信使 · Ring Run — 原创单文件伪3D飞行游戏，零网络请求 */
+const cv=document.getElementById('game'), ctx=cv.getContext('2d');
+const W=1280,H=720,HORIZON=300;
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const lerp=(a,b,t)=>a+(b-a)*t;
+const TAU=Math.PI*2;
+
+// ---------- 状态 ----------
+const S={
+  mode:'menu',           // menu | flying | over | paused
+  t:0, dist:0, score:0, ringsHit:0, ringsTotal:12, timeLeft:90,
+  x:0, y:120,            // 横向偏移 / 高度(m)
+  vx:0, vy:0, bank:0, pitch:0,
+  speed:180,             // km/h
+  heading:90,            // 度
+  msg:'', msgT:0, flash:0,
+  mouseX:0, mouseY:0, mouseOn:false,
+  keys:{}, best:0, reason:''
+};
+try{S.best=+localStorage.getItem('ringrun_best')||0}catch(e){}
+
+// 目标环：z=前方距离(m)，x=横向，y=高度
+let rings=[];
+function makeRings(){
+  rings=[];
+  let x=0,y=130;
+  for(let i=0;i<S.ringsTotal;i++){
+    x=clamp(x+(Math.sin(i*2.7)*140)+(i%3-1)*60,-260,260);
+    y=clamp(y+Math.cos(i*1.9)*55,60,260);
+    rings.push({z:700+i*650,x:x,y:y,r:46,hit:false,missed:false,id:i+1});
+  }
+}
+makeRings();
+
+function reset(){
+  S.t=0;S.dist=0;S.score=0;S.ringsHit=0;S.timeLeft=90;
+  S.x=0;S.y=120;S.vx=0;S.vy=0;S.bank=0;S.pitch=0;S.speed=180;S.heading=90;
+  S.msg='';S.msgT=0;S.flash=0;S.reason='';
+  makeRings();
+}
+function start(){ reset(); S.mode='flying'; say('起飞！穿过金色目标环'); beep(660,.12,'sine',.15); setTimeout(()=>beep(880,.16,'sine',.15),130); }
+function say(m){S.msg=m;S.msgT=2.6;}
+function gameOver(reason){
+  S.mode='over';S.reason=reason;
+  if(S.score>S.best){S.best=S.score;try{localStorage.setItem('ringrun_best',S.best)}catch(e){}}
+  beep(reason==='坠毁'?160:520,.4,'triangle',.18);
+}
+
+// ---------- 音效（WebAudio 合成，无外部文件） ----------
+let AC=null,engineOsc=null,engineGain=null;
+function audio(){
+  if(AC) return AC;
+  try{
+    AC=new (window.AudioContext||window.webkitAudioContext)();
+    engineOsc=AC.createOscillator();engineGain=AC.createGain();
+    engineOsc.type='sawtooth';engineOsc.frequency.value=70;engineGain.gain.value=0;
+    const f=AC.createBiquadFilter();f.type='lowpass';f.frequency.value=420;
+    engineOsc.connect(f);f.connect(engineGain);engineGain.connect(AC.destination);
+    engineOsc.start();
+  }catch(e){}
+  return AC;
+}
+function beep(freq,dur,type,vol){
+  if(!audio())return;
+  const o=AC.createOscillator(),g=AC.createGain(),t=AC.currentTime;
+  o.type=type||'sine';o.frequency.value=freq;
+  g.gain.setValueAtTime(vol||.12,t);g.gain.exponentialRampToValueAtTime(.001,t+dur);
+  o.connect(g);g.connect(AC.destination);o.start(t);o.stop(t+dur+.02);
+}
+
+// ---------- 输入 ----------
+addEventListener('keydown',e=>{
+  const k=e.key.toLowerCase();S.keys[k]=true;S.keys[e.key]=true;
+  if(['arrowup','arrowdown','arrowleft','arrowright',' '].includes(k))e.preventDefault();
+  if(k==='enter'){ if(S.mode==='menu'||S.mode==='over')start(); }
+  if(k==='r'&&S.mode!=='menu')start();
+  if(k==='p'){ if(S.mode==='flying')S.mode='paused'; else if(S.mode==='paused')S.mode='flying'; }
+  audio();
+});
+addEventListener('keyup',e=>{S.keys[e.key.toLowerCase()]=false;S.keys[e.key]=false;});
+cv.addEventListener('mousemove',e=>{
+  const r=cv.getBoundingClientRect();
+  S.mouseX=((e.clientX-r.left)/r.width-.5)*2;
+  S.mouseY=((e.clientY-r.top)/r.height-.5)*2;
+  S.mouseOn=true;
+});
+cv.addEventListener('mousedown',()=>{audio();if(S.mode==='menu'||S.mode==='over')start();});
+cv.addEventListener('mouseleave',()=>{S.mouseOn=false;});
+
+// ---------- 更新 ----------
+function update(dt){
+  S.t+=dt;
+  if(S.msgT>0)S.msgT-=dt;
+  if(S.flash>0)S.flash-=dt*2;
+  const flying=S.mode==='flying';
+  // 菜单/结束时也缓慢巡航，画面保持活的
+  const cruise=flying?1:0.45;
+
+  if(flying){
+    S.timeLeft-=dt;
+    if(S.timeLeft<=0){S.timeLeft=0;gameOver('时间到');}
+    let ax=0,ay=0;
+    if(S.keys['arrowleft']||S.keys['a'])ax-=1;
+    if(S.keys['arrowright']||S.keys['d'])ax+=1;
+    if(S.keys['arrowup']||S.keys['w'])ay+=1;
+    if(S.keys['arrowdown']||S.keys['s'])ay-=1;
+    if(S.mouseOn&&ax===0&&ay===0){ax=clamp(S.mouseX*1.4,-1,1);ay=clamp(-S.mouseY*1.2,-1,1);}
+    S.vx=lerp(S.vx,ax*150,dt*3.2);
+    S.vy=lerp(S.vy,ay*62,dt*3.2);
+    S.bank=lerp(S.bank,ax*0.85,dt*4);
+    S.pitch=lerp(S.pitch,ay*0.35,dt*4);
+    const boost=(S.keys['shift']||S.keys[' '])?1:0;
+    const brake=S.keys['control']?1:0;
+    const target=180+boost*110-brake*70-ay*18;
+    S.speed=lerp(S.speed,target,dt*1.6);
+    S.heading=(S.heading+S.bank*26*dt+360)%360;
+    S.x=clamp(S.x+S.vx*dt,-420,420);
+    S.y+=S.vy*dt;
+    if(S.y>340){S.y=340;S.vy=Math.min(S.vy,0);}
+    if(S.y<=14){S.y=14;gameOver('坠毁');}
+  }else{
+    S.bank=lerp(S.bank,Math.sin(S.t*.5)*.12,dt*2);
+    S.pitch=lerp(S.pitch,Math.sin(S.t*.7)*.05,dt*2);
+    S.speed=lerp(S.speed,170,dt);
+    S.y=lerp(S.y,125+Math.sin(S.t*.6)*10,dt);
+    S.x=lerp(S.x,Math.sin(S.t*.3)*40,dt);
+  }
+  const v=S.speed/3.6; // m/s
+  S.dist+=v*dt*cruise;
+
+  if(flying){
+    for(const r of rings){
+      const dz=r.z-S.dist;
+      if(!r.hit&&!r.missed&&dz<0){
+        const dx=S.x-r.x,dy=S.y-r.y;
+        if(Math.hypot(dx,dy)<=r.r){
+          r.hit=true;S.ringsHit++;S.flash=1;
+          const pts=100+Math.round(S.speed/4);
+          S.score+=pts;S.timeLeft=Math.min(99,S.timeLeft+4);
+          say('穿环成功 +'+pts+' 分，时间 +4 秒');
+          beep(880,.14,'sine',.16);setTimeout(()=>beep(1320,.2,'sine',.16),110);
+          if(S.ringsHit===S.ringsTotal)gameOver('全部目标环完成');
+        }else{
+          r.missed=true;say('错过第 '+r.id+' 个环');
+          beep(240,.22,'triangle',.12);
+        }
+      }
+    }
+    if(rings.every(r=>r.hit||r.missed)&&S.mode==='flying')gameOver('航线结束');
+  }
+  if(engineGain){
+    engineGain.gain.value=flying?0.028:0.012;
+    engineOsc.frequency.value=55+S.speed*0.35;
+  }
+}
+
+// ---------- 投影 ----------
+function project(wx,wy,wz){ // 世界 -> 屏幕；wz 为前方距离
+  const dz=Math.max(wz,1);
+  const scale=620/dz;
+  return {x:W/2+(wx-S.x)*scale, y:HORIZON+(S.y-wy)*scale*0.62, s:scale, dz:dz};
+}
+const groundY=z=>HORIZON+ (620/Math.max(z,1))*S.y*0.62;
+
+// ---------- 绘制 ----------
+function drawSky(){
+  const g=ctx.createLinearGradient(0,0,0,HORIZON+40);
+  g.addColorStop(0,'#2f7fc4');g.addColorStop(.55,'#79b9e6');g.addColorStop(1,'#dcefff');
+  ctx.fillStyle=g;ctx.fillRect(0,0,W,HORIZON+2);
+  // 太阳
+  const sx=1030,sy=92;
+  const sg=ctx.createRadialGradient(sx,sy,8,sx,sy,120);
+  sg.addColorStop(0,'rgba(255,244,190,.95)');sg.addColorStop(.25,'rgba(255,230,150,.55)');sg.addColorStop(1,'rgba(255,230,150,0)');
+  ctx.fillStyle=sg;ctx.beginPath();ctx.arc(sx,sy,120,0,TAU);ctx.fill();
+  ctx.fillStyle='#fff3b0';ctx.beginPath();ctx.arc(sx,sy,34,0,TAU);ctx.fill();
+  // 云（随航向/距离漂移）
+  ctx.fillStyle='rgba(255,255,255,.88)';
+  for(let i=0;i<14;i++){
+    const cx=((i*337 - S.dist*0.6 - S.heading*2)%1500+1500)%1500-110;
+    const cy=36+(i*53)%190, s=.6+((i*29)%10)/14;
+    cloud(cx,cy,s);
+  }
+}
+function cloud(x,y,s){
+  ctx.beginPath();
+  ctx.ellipse(x,y,58*s,20*s,0,0,TAU);
+  ctx.ellipse(x-38*s,y+6*s,38*s,15*s,0,0,TAU);
+  ctx.ellipse(x+40*s,y+6*s,42*s,16*s,0,0,TAU);
+  ctx.ellipse(x+2*s,y-14*s,36*s,17*s,0,0,TAU);
+  ctx.fill();
+}
+function drawMountains(){
+  // 两层山脊（可辨认地形）
+  ridge(0.35,'#5d84a8',150,46);
+  ridge(0.7,'#41688c',196,64);
+}
+function ridge(par,color,base,amp){
+  ctx.fillStyle=color;ctx.beginPath();ctx.moveTo(0,HORIZON+2);
+  for(let x=0;x<=W;x+=16){
+    const n=Math.sin((x+S.dist*par)*0.011)*amp+Math.sin((x+S.dist*par)*0.004+2)*amp*.7;
+    ctx.lineTo(x,base-Math.abs(n));
+  }
+  ctx.lineTo(W,HORIZON+2);ctx.closePath();ctx.fill();
+  // 雪顶
+  ctx.fillStyle='rgba(255,255,255,.75)';
+  for(let x=24;x<W;x+=128){
+    const n=Math.sin((x+S.dist*par)*0.011)*amp+Math.sin((x+S.dist*par)*0.004+2)*amp*.7;
+    const y=base-Math.abs(n);
+    if(y<base-amp*1.05){ctx.beginPath();ctx.moveTo(x-16,y+18);ctx.lineTo(x,y);ctx.lineTo(x+16,y+18);ctx.lineTo(x+5,y+12);ctx.lineTo(x,y+17);ctx.lineTo(x-6,y+11);ctx.closePath();ctx.fill();}
+  }
+}
+function drawGround(){
+  ctx.fillStyle='#57a04e';ctx.fillRect(0,HORIZON,W,H-HORIZON);
+  // 草地条带（伪3D 滚动）
+  const seg=60, off=S.dist% (seg*2);
+  for(let i=26;i>=0;i--){
+    const z1=i*seg-off+8, z2=z1+seg;
+    const y1=Math.min(groundY(z1),H+80), y2=Math.min(groundY(z2),H+80);
+    if(y2<HORIZON)continue;
+    ctx.fillStyle=((i+Math.floor(S.dist/(seg*2)))%2===0)?'#5da653':'#4f9847';
+    ctx.fillRect(0,Math.max(y2,HORIZON),W,y1-y2+2);
+  }
+  // 田野色块
+  for(let i=0;i<10;i++){
+    const z=((i*430 - S.dist)%4300+4300)%4300+120;
+    const side=i%2?1:-1;
+    const p1=project(side*520,0,z),p2=project(side*150,0,z),p3=project(side*150,0,z+260),p4=project(side*520,0,z+260);
+    ctx.fillStyle=i%3?'rgba(214,178,84,.55)':'rgba(120,170,70,.55)';
+    ctx.beginPath();ctx.moveTo(p1.x,p1.y);ctx.lineTo(p2.x,p2.y);ctx.lineTo(p3.x,p3.y);ctx.lineTo(p4.x,p4.y);ctx.closePath();ctx.fill();
+  }
+  drawRiver();
+  drawRunway();
+  drawTrees();
+}
+function drawRiver(){
+  // 蜿蜒河流：沿前方距离采样
+  ctx.lineCap='round';
+  for(let pass=0;pass<2;pass++){
+    ctx.strokeStyle=pass?'#57b6e8':'#3d94cc';
+    ctx.beginPath();
+    let started=false;
+    for(let z=2400;z>=60;z-=90){
+      const wx=-330+Math.sin((z+S.dist)*0.0016)*190;
+      const p=project(wx,0,z);
+      const wdt=clamp(9000/z,2,58)*(pass?0.72:1);
+      if(!started){ctx.moveTo(p.x,p.y);started=true;}
+      else ctx.lineTo(p.x,p.y);
+      ctx.lineWidth=wdt;
+    }
+    ctx.stroke();
+  }
+  // 河面高光
+  ctx.strokeStyle='rgba(255,255,255,.5)';ctx.lineWidth=2;ctx.beginPath();
+  let st=false;
+  for(let z=2400;z>=120;z-=120){
+    const wx=-330+Math.sin((z+S.dist)*0.0016)*190-14;
+    const p=project(wx,0,z);
+    if(!st){ctx.moveTo(p.x,p.y);st=true;}else ctx.lineTo(p.x,p.y);
+  }
+  ctx.stroke();
+}
+function drawRunway(){
+  // 前方跑道（起飞跑道在身后延伸、远处另有一条备用跑道）
+  const base=((2600 - S.dist)%5200+5200)%5200;
+  runwayAt(base+300,120);
+  runwayAt(-S.dist%5200,0); // 脚下跑道段（起飞时可见）
+}
+function runwayAt(z0,cx){
+  const z1=z0,z2=z0+900;
+  if(z2<40)return;
+  const a=project(cx-34,0,Math.max(z1,30)),b=project(cx+34,0,Math.max(z1,30));
+  const c=project(cx+34,0,z2),d=project(cx-34,0,z2);
+  ctx.fillStyle='#3c4249';
+  ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.lineTo(c.x,c.y);ctx.lineTo(d.x,d.y);ctx.closePath();ctx.fill();
+  // 边线
+  ctx.strokeStyle='rgba(255,255,255,.9)';ctx.lineWidth=Math.max(1,900/Math.max(z1,60));
+  ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(d.x,d.y);ctx.moveTo(b.x,b.y);ctx.lineTo(c.x,c.y);ctx.stroke();
+  // 中线虚线
+  ctx.fillStyle='#f5f7fa';
+  for(let i=0;i<9;i++){
+    const za=z0+i*100+20,zb=za+46;
+    if(zb<40)continue;
+    const p1=project(cx-2.2,0,Math.max(za,30)),p2=project(cx+2.2,0,Math.max(za,30));
+    const p3=project(cx+2.2,0,zb),p4=project(cx-2.2,0,zb);
+    ctx.beginPath();ctx.moveTo(p1.x,p1.y);ctx.lineTo(p2.x,p2.y);ctx.lineTo(p3.x,p3.y);ctx.lineTo(p4.x,p4.y);ctx.closePath();ctx.fill();
+  }
+  // 跑道灯
+  for(let i=0;i<10;i++){
+    const z=z0+i*100;
+    if(z<40)continue;
+    for(const s of[-1,1]){
+      const p=project(cx+s*40,0,z);
+      ctx.fillStyle='#ffd75e';ctx.beginPath();ctx.arc(p.x,p.y,clamp(260/z,1.2,5),0,TAU);ctx.fill();
+    }
+  }
+}
+function drawTrees(){
+  for(let i=0;i<46;i++){
+    const z=((i*173 - S.dist)%3600+3600)%3600+90;
+    const side=(i%2?1:-1), wx=side*(120+((i*97)%380));
+    if(Math.abs(wx)<80)continue;
+    const p=project(wx,0,z), s=clamp(2600/z,2,34);
+    if(p.y>H+40)continue;
+    ctx.fillStyle='#6b4a2b';ctx.fillRect(p.x-s*.07,p.y-s*.5,s*.14,s*.5);
+    ctx.fillStyle=i%3?'#2e7d3b':'#3c9950';
+    ctx.beginPath();ctx.moveTo(p.x,p.y-s*1.7);ctx.lineTo(p.x-s*.55,p.y-s*.35);ctx.lineTo(p.x+s*.55,p.y-s*.35);ctx.closePath();ctx.fill();
+    ctx.beginPath();ctx.moveTo(p.x,p.y-s*2.15);ctx.lineTo(p.x-s*.4,p.y-s*.95);ctx.lineTo(p.x+s*.4,p.y-s*.95);ctx.closePath();ctx.fill();
+  }
+}
+function drawRings(){
+  const sorted=[...rings].sort((a,b)=>b.z-a.z);
+  for(const r of sorted){
+    const dz=r.z-S.dist;
+    if(dz<25||dz>3400)continue;
+    const p=project(r.x,r.y,dz);
+    const rad=r.r*p.s*0.62;
+    if(rad<2)continue;
+    const isNext=!r.hit&&!r.missed&&rings.find(q=>!q.hit&&!q.missed)===r;
+    const pulse=isNext?1+Math.sin(S.t*6)*0.05:1;
+    ctx.save();
+    ctx.lineWidth=clamp(rad*0.14,2,16);
+    ctx.strokeStyle=r.hit?'rgba(90,220,140,.9)':r.missed?'rgba(160,160,160,.55)':isNext?'#ffc21f':'rgba(255,190,60,.75)';
+    ctx.shadowColor=isNext?'rgba(255,190,30,.9)':'transparent';
+    ctx.shadowBlur=isNext?26:0;
+    ctx.beginPath();ctx.arc(p.x,p.y,rad*pulse,0,TAU);ctx.stroke();
+    ctx.shadowBlur=0;
+    // 环上小灯
+    for(let i=0;i<8;i++){
+      const a=i/8*TAU+S.t*1.5;
+      ctx.fillStyle=(i%2)?'#fff3c4':'#ff9d2e';
+      ctx.beginPath();ctx.arc(p.x+Math.cos(a)*rad*pulse,p.y+Math.sin(a)*rad*pulse,clamp(rad*.07,1.5,7),0,TAU);ctx.fill();
+    }
+    if(isNext&&rad>16){
+      ctx.fillStyle='#fff';ctx.font='bold '+clamp(rad*.42,13,34)+'px sans-serif';
+      ctx.textAlign='center';ctx.fillText(r.id,p.x,p.y+clamp(rad*.15,5,12));
+      ctx.font='bold 15px sans-serif';ctx.fillStyle='rgba(10,30,50,.85)';
+      ctx.fillText(Math.round(dz)+' m',p.x,p.y-rad-14);
+    }
+    ctx.restore();
+  }
+  // 下一环方向箭头
+  const nxt=rings.find(q=>!q.hit&&!q.missed);
+  if(nxt&&S.mode==='flying'){
+    const dx=nxt.x-S.x,dy=nxt.y-S.y;
+    if(Math.abs(dx)>70||Math.abs(dy)>55){
+      const a=Math.atan2(-dy,dx);
+      ctx.save();ctx.translate(W/2,H-215);ctx.rotate(a);
+      ctx.fillStyle='rgba(255,194,31,.95)';
+      ctx.beginPath();ctx.moveTo(26,0);ctx.lineTo(-12,-11);ctx.lineTo(-4,0);ctx.lineTo(-12,11);ctx.closePath();ctx.fill();
+      ctx.restore();
+    }
+  }
+}
+function drawPlane(){
+  // 追逐视角：飞机在画面下方中央，随倾斜/俯仰摆动
+  const px=W/2+S.bank*36, py=H-168-S.pitch*46+Math.sin(S.t*7)*2;
+  ctx.save();ctx.translate(px,py);ctx.rotate(S.bank*0.75);ctx.scale(1,1-S.pitch*0.25);
+  // 影子感的尾迹
+  ctx.fillStyle='rgba(255,255,255,.28)';
+  ctx.beginPath();ctx.ellipse(-150,26,120,7,0,0,TAU);ctx.fill();
+  ctx.beginPath();ctx.ellipse(150,26,120,7,0,0,TAU);ctx.fill();
+  // 主翼
+  const wing=ctx.createLinearGradient(-190,0,190,0);
+  wing.addColorStop(0,'#d94f30');wing.addColorStop(.5,'#f2764a');wing.addColorStop(1,'#d94f30');
+  ctx.fillStyle=wing;
+  ctx.beginPath();
+  ctx.moveTo(-198,8);ctx.lineTo(-52,-12);ctx.lineTo(52,-12);ctx.lineTo(198,8);
+  ctx.lineTo(186,30);ctx.lineTo(46,16);ctx.lineTo(-46,16);ctx.lineTo(-186,30);
+  ctx.closePath();ctx.fill();
+  ctx.strokeStyle='rgba(120,30,10,.55)';ctx.lineWidth=2;ctx.stroke();
+  // 翼尖灯（亮起）
+  for(const [lx,c] of [[-194,'#ff3b30'],[194,'#2ee66b']]){
+    const gl=ctx.createRadialGradient(lx,18,1,lx,18,26);
+    gl.addColorStop(0,c);gl.addColorStop(1,'rgba(0,0,0,0)');
+    ctx.fillStyle=gl;ctx.beginPath();ctx.arc(lx,18,26,0,TAU);ctx.fill();
+    ctx.fillStyle='#fff';ctx.beginPath();ctx.arc(lx,18,4,0,TAU);ctx.fill();
+  }
+  // 机身
+  const body=ctx.createLinearGradient(0,-120,0,70);
+  body.addColorStop(0,'#ffffff');body.addColorStop(.6,'#e8eef4');body.addColorStop(1,'#b9c7d4');
+  ctx.fillStyle=body;
+  ctx.beginPath();
+  ctx.moveTo(0,-128);
+  ctx.bezierCurveTo(26,-96,34,-40,32,18);
+  ctx.bezierCurveTo(30,52,16,68,0,68);
+  ctx.bezierCurveTo(-16,68,-30,52,-32,18);
+  ctx.bezierCurveTo(-34,-40,-26,-96,0,-128);
+  ctx.fill();ctx.strokeStyle='rgba(70,90,110,.5)';ctx.stroke();
+  // 机身彩条
+  ctx.fillStyle='#1f7ac2';
+  ctx.beginPath();ctx.moveTo(-31,26);ctx.lineTo(31,26);ctx.lineTo(28,42);ctx.lineTo(-28,42);ctx.closePath();ctx.fill();
+  // 座舱盖（驾驶舱可见）
+  const canopy=ctx.createLinearGradient(0,-96,0,-30);
+  canopy.addColorStop(0,'#bfe9ff');canopy.addColorStop(.5,'#3d8fc9');canopy.addColorStop(1,'#17557f');
+  ctx.fillStyle=canopy;
+  ctx.beginPath();ctx.ellipse(0,-62,19,36,0,0,TAU);ctx.fill();
+  ctx.fillStyle='rgba(255,255,255,.75)';
+  ctx.beginPath();ctx.ellipse(-7,-78,6,16,-.3,0,TAU);ctx.fill();
+  // 飞行员头盔
+  ctx.fillStyle='#f2f5f8';ctx.beginPath();ctx.arc(0,-58,10,0,TAU);ctx.fill();
+  ctx.fillStyle='#22303e';ctx.beginPath();ctx.ellipse(0,-60,8,5,0,0,TAU);ctx.fill();
+  // 垂尾 + 平尾
+  ctx.fillStyle='#d94f30';
+  ctx.beginPath();ctx.moveTo(-6,38);ctx.lineTo(0,2);ctx.lineTo(6,38);ctx.lineTo(4,66);ctx.lineTo(-4,66);ctx.closePath();ctx.fill();
+  ctx.fillStyle='#f2764a';
+  ctx.beginPath();ctx.moveTo(-74,58);ctx.lineTo(-14,40);ctx.lineTo(14,40);ctx.lineTo(74,58);ctx.lineTo(66,70);ctx.lineTo(-66,70);ctx.closePath();ctx.fill();
+  // 螺旋桨模糊盘（机头方向）
+  ctx.strokeStyle='rgba(240,248,255,.35)';ctx.lineWidth=5;
+  ctx.beginPath();ctx.ellipse(0,-126,52,9,0,0,TAU);ctx.stroke();
+  ctx.restore();
+}
+function gauge(x,y,r,label,value,unit,min,max,color){
+  ctx.save();
+  ctx.fillStyle='rgba(8,22,38,.78)';
+  ctx.beginPath();ctx.arc(x,y,r,0,TAU);ctx.fill();
+  ctx.strokeStyle='rgba(140,210,255,.9)';ctx.lineWidth=2;ctx.stroke();
+  // 刻度
+  for(let i=0;i<=10;i++){
+    const a=Math.PI*0.75+i/10*Math.PI*1.5;
+    ctx.strokeStyle=i%5?'rgba(200,230,255,.55)':'#fff';ctx.lineWidth=i%5?1.5:2.5;
+    ctx.beginPath();
+    ctx.moveTo(x+Math.cos(a)*(r-9),y+Math.sin(a)*(r-9));
+    ctx.lineTo(x+Math.cos(a)*(r-3),y+Math.sin(a)*(r-3));ctx.stroke();
+  }
+  const t=clamp((value-min)/(max-min),0,1);
+  const a=Math.PI*0.75+t*Math.PI*1.5;
+  ctx.strokeStyle=color;ctx.lineWidth=3.5;ctx.lineCap='round';
+  ctx.shadowColor=color;ctx.shadowBlur=9;
+  ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x+Math.cos(a)*(r-13),y+Math.sin(a)*(r-13));ctx.stroke();
+  ctx.shadowBlur=0;
+  ctx.fillStyle='#fff';ctx.beginPath();ctx.arc(x,y,4,0,TAU);ctx.fill();
+  ctx.textAlign='center';
+  ctx.fillStyle='#bfe3ff';ctx.font='bold 12px sans-serif';ctx.fillText(label,x,y+r-20);
+  ctx.fillStyle='#fff';ctx.font='bold 17px sans-serif';
+  ctx.fillText(Math.round(value)+unit,x,y+r+18);
+  ctx.restore();
+}
+function drawHUD(){
+  // 顶部信息条
+  ctx.fillStyle='rgba(8,22,38,.62)';
+  roundRect(18,16,418,58,12);ctx.fill();
+  ctx.textAlign='left';ctx.fillStyle='#fff';
+  ctx.font='bold 24px sans-serif';
+  ctx.fillText('得分 '+S.score,36,54);
+  ctx.font='bold 19px sans-serif';ctx.fillStyle='#ffd75e';
+  ctx.fillText('目标环 '+S.ringsHit+' / '+S.ringsTotal,188,54);
+  ctx.fillStyle=S.timeLeft<=10&&S.mode==='flying'?'#ff6b5e':'#bfe3ff';
+  ctx.fillText('剩余 '+Math.ceil(S.timeLeft)+' 秒',330,54);
+  // 航向条（顶部中央）
+  const hx=W/2,hy=44;
+  ctx.fillStyle='rgba(8,22,38,.62)';roundRect(hx-190,16,380,56,12);ctx.fill();
+  ctx.save();ctx.beginPath();ctx.rect(hx-182,20,364,48);ctx.clip();
+  ctx.textAlign='center';ctx.font='bold 16px sans-serif';
+  for(let d=-60;d<=60;d+=15){
+    let hd=Math.round((S.heading+d+360)%360);
+    const x=hx+d*3;
+    const label=hd===0?'北 N':hd===90?'东 E':hd===180?'南 S':hd===270?'西 W':String(hd).padStart(3,'0');
+    ctx.fillStyle=hd%90===0?'#ffd75e':'#dcefff';
+    ctx.fillText(label,x,46);
+    ctx.fillRect(x-1,52,2,10);
+  }
+  ctx.restore();
+  ctx.fillStyle='#ffc21f';
+  ctx.beginPath();ctx.moveTo(hx-8,16);ctx.lineTo(hx+8,16);ctx.lineTo(hx,28);ctx.closePath();ctx.fill();
+  ctx.fillStyle='#fff';ctx.font='bold 15px sans-serif';ctx.textAlign='center';
+  ctx.fillText('航向 '+String(Math.round(S.heading)%360).padStart(3,'0')+'°',hx,68);
+  // 仪表（亮起）：高度 / 速度 / 升降
+  gauge(92,H-96,62,'高度 ALT',S.y,' m',0,350,'#57e6a9');
+  gauge(W-92,H-96,62,'速度 SPD',S.speed,' km/h',0,320,'#ffc21f');
+  gauge(W-92,H-252,46,'升降 VSI',S.vy,' m/s',-70,70,'#6ec6ff');
+  // 姿态指示（小）
+  ctx.save();ctx.translate(92,H-252);
+  ctx.fillStyle='rgba(8,22,38,.78)';ctx.beginPath();ctx.arc(0,0,46,0,TAU);ctx.fill();
+  ctx.save();ctx.beginPath();ctx.arc(0,0,42,0,TAU);ctx.clip();
+  ctx.rotate(-S.bank*.8);ctx.translate(0,S.pitch*36);
+  ctx.fillStyle='#3d8fc9';ctx.fillRect(-60,-70,120,70);
+  ctx.fillStyle='#8a5a33';ctx.fillRect(-60,0,120,70);
+  ctx.fillStyle='#fff';ctx.fillRect(-60,-1.5,120,3);
+  ctx.restore();
+  ctx.strokeStyle='#ffc21f';ctx.lineWidth=3.5;ctx.lineCap='round';
+  ctx.beginPath();ctx.moveTo(-26,0);ctx.lineTo(-9,0);ctx.lineTo(0,7);ctx.lineTo(9,0);ctx.lineTo(26,0);ctx.stroke();
+  ctx.strokeStyle='rgba(140,210,255,.9)';ctx.lineWidth=2;
+  ctx.beginPath();ctx.arc(0,0,46,0,TAU);ctx.stroke();
+  ctx.fillStyle='#bfe3ff';ctx.font='bold 11px sans-serif';ctx.textAlign='center';
+  ctx.fillText('姿态',0,62);
+  ctx.restore();
+  // 中央消息
+  if(S.msgT>0){
+    ctx.globalAlpha=clamp(S.msgT,0,1);
+    ctx.font='bold 30px sans-serif';ctx.textAlign='center';
+    ctx.lineWidth=6;ctx.strokeStyle='rgba(8,30,50,.75)';
+    ctx.strokeText(S.msg,W/2,150);
+    ctx.fillStyle='#fff';ctx.fillText(S.msg,W/2,150);
+    ctx.globalAlpha=1;
+  }
+  if(S.flash>0){ctx.fillStyle='rgba(255,220,90,'+(S.flash*.22)+')';ctx.fillRect(0,0,W,H);}
+  // 低空警告
+  if(S.mode==='flying'&&S.y<42){
+    ctx.fillStyle=Math.sin(S.t*10)>0?'#ff5147':'#ffb3ad';
+    ctx.font='bold 26px sans-serif';ctx.textAlign='center';
+    ctx.fillText('⚠ 高度过低，拉起！',W/2,196);
+  }
+}
+function roundRect(x,y,w,h,r){
+  ctx.beginPath();
+  ctx.moveTo(x+r,y);ctx.arcTo(x+w,y,x+w,y+h,r);ctx.arcTo(x+w,y+h,x,y+h,r);
+  ctx.arcTo(x,y+h,x,y,r);ctx.arcTo(x,y,x+w,y,r);ctx.closePath();
+}
+function panel(title,lines,btn){
+  ctx.fillStyle='rgba(6,18,34,.55)';ctx.fillRect(0,0,W,H);
+  const pw=640,ph=88+lines.length*36+86,px=(W-pw)/2,py=(H-ph)/2-30;
+  ctx.fillStyle='rgba(10,28,48,.92)';roundRect(px,py,pw,ph,20);ctx.fill();
+  ctx.strokeStyle='rgba(255,194,31,.85)';ctx.lineWidth=2.5;roundRect(px,py,pw,ph,20);ctx.stroke();
+  ctx.textAlign='center';
+  ctx.fillStyle='#ffc21f';ctx.font='bold 46px sans-serif';
+  ctx.fillText(title,W/2,py+66);
+  ctx.fillStyle='#eaf4ff';ctx.font='21px sans-serif';
+  lines.forEach((l,i)=>ctx.fillText(l,W/2,py+116+i*36));
+  const bw=300,bh=54,bx=(W-bw)/2,by=py+ph-76;
+  ctx.fillStyle='#f2764a';roundRect(bx,by,bw,bh,27);ctx.fill();
+  ctx.fillStyle='#fff';ctx.font='bold 24px sans-serif';
+  ctx.fillText(btn,W/2,by+36);
+}
+function draw(){
+  ctx.clearRect(0,0,W,H);
+  drawSky();drawMountains();drawGround();drawRings();drawPlane();drawHUD();
+  if(S.mode==='menu'){
+    panel('云端信使 · Ring Run',[
+      '驾驶小飞机穿过 12 个金色目标环，90 秒内尽量拿高分',
+      '方向键 / WASD 或鼠标：转向与升降',
+      'Shift 或空格：加速　Ctrl：减速　P：暂停　R：重开',
+      '穿环 +分并 +4 秒；别撞地，也别错过环',
+      '历史最佳：'+S.best+' 分'
+    ],'▶ 按回车 / 点击开始');
+  }else if(S.mode==='paused'){
+    panel('已暂停',['按 P 继续飞行','当前得分 '+S.score+'　目标环 '+S.ringsHit+' / '+S.ringsTotal],'按 P 继续');
+  }else if(S.mode==='over'){
+    panel(S.reason==='全部目标环完成'?'🎉 航线完成！':'飞行结束',[
+      '结束原因：'+S.reason,
+      '最终得分：'+S.score+'　穿环：'+S.ringsHit+' / '+S.ringsTotal,
+      '历史最佳：'+S.best+' 分'
+    ],'▶ 按回车 / 点击再飞一次');
+  }
+}
+
+// ---------- 主循环 ----------
+let last=performance.now();
+function frame(now){
+  const dt=clamp((now-last)/1000,0,0.05);last=now;
+  if(S.mode!=='paused')update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// 截图/自动化验证用：?auto=1 直接起飞，?auto=2 飞到环前，?auto=3 结束画面
+const q=new URLSearchParams(location.search).get('auto');
+if(q){
+  start();
+  if(q==='2'){S.dist=2350;S.x=rings[2].x-30;S.y=rings[2].y+8;S.ringsHit=2;S.score=320;S.timeLeft=74;rings[0].hit=rings[1].hit=true;say('穿环成功 +160 分，时间 +4 秒');S.flash=.6;}
+  if(q==='3'){S.ringsHit=9;S.score=1480;S.timeLeft=0;gameOver('时间到');}
+}
+window.__game=S; // 便于无头验证读取状态
+</script>
+</body>
+</html>
